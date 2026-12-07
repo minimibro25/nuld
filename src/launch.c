@@ -7,14 +7,14 @@
 #include "disc.h"
 #include "home.h"
 
-#define POPSTARTER "mass0:/POPS/POPSTARTER.ELF" // PS1 games only with NULD on the USB (POPStarter reads mass:)
+#define EMBER_ELF "mass0:/Ember/ember.elf"
 
 
 const char *launch_problem(int i) // why X cannot start entry i, or NULL (shown as a toast)
 {
 	if (cv[i].kind == K_PS2 && !neutrino) return L("Falta Neutrino: cópialo a la carpeta neutrino/", "Neutrino missing: copy it to the neutrino/ folder");
-	if (cv[i].kind == K_PS1 && (!exists(POPSTARTER) || !exists("mass0:/POPS/POPS_IOX.PAK")))
-		return L("Faltan POPSTARTER.ELF y POPS_IOX.PAK en mass0:/POPS/", "POPSTARTER.ELF and POPS_IOX.PAK missing in mass0:/POPS/");
+	if (cv[i].kind == K_PS1 && !exists(EMBER_ELF))
+		return L("Falta ember.elf en mass0:/Ember/", "ember.elf missing in mass0:/Ember/");
 	if (cv[i].kind == K_DISC && (cv[i].disc == D_NONE || cv[i].disc == D_READING)) return L("No hay un disco listo", "No disc ready");
 	if (cv[i].kind == K_DISC && (cv[i].disc == D_OTHER || !*cv[i].boot)) return L("Este disco no se puede iniciar", "This disc cannot be started");
 	return NULL;
@@ -91,10 +91,10 @@ static const char *app_fetch(int i, char *file, int n)
 	                st == 200 ? file : net_err(st)), why;
 }
 
-void launch(int i) // per kind (phase 11): Neutrino, POPStarter, an app ELF, or the BIOS for discs
+void launch(int i) // per kind (phase 11): Neutrino, Ember, an app ELF, or the BIOS for discs
 {
 	launch_err = NULL;
-	const char *how[4] = {L("INICIANDO CON NEUTRINO", "STARTING WITH NEUTRINO"), L("INICIANDO CON POPSTARTER", "STARTING WITH POPSTARTER"), L("INICIANDO APLICACIÓN", "STARTING APPLICATION"),
+	const char *how[4] = {L("INICIANDO CON NEUTRINO", "STARTING WITH NEUTRINO"), L("INICIANDO CON EMBER", "STARTING WITH EMBER"), L("INICIANDO APLICACIÓN", "STARTING APPLICATION"),
 	                             L("INICIANDO DISCO", "STARTING DISC")};
 	for (int t = 0; t < (theme_id == TH_NULD ? 40 : 64); t++) { // let the confirm sound play while the screen fades to the entry's name
 		gfx_begin();
@@ -121,7 +121,7 @@ void launch(int i) // per kind (phase 11): Neutrino, POPStarter, an app ELF, or 
 	int ra = 0;
 	if (!ra_busy && neutrino_ra && ra_game_ok(i) && ra_state[i] == RA_SET && ra_on)
 		ra_abort = 0, ra = ra_prepare(i, ra_arg, sizeof(ra_arg)), ra_abort = 1;
-	static char file[200], arg0[200];
+	static char file[200], arg0[200], arg1[200];
 	if (cv[i].kind == K_APP && on_catalog(i) && (launch_err = app_fetch(i, file, sizeof(file)))) return;
 	if (!ra_busy && dl_state != 1 && dl_state != 2) net_down(); // ponytail: a cover download in flight keeps it up
 	// no libcdvd call of the disc thread left half-way under the next program (Neutrino's branch: after its checks)
@@ -135,22 +135,26 @@ void launch(int i) // per kind (phase 11): Neutrino, POPStarter, an app ELF, or 
 		return;
 	}
 	if (cv[i].kind != K_PS2) { // loader argv: the file, then the program's argv
-		char *argv[2] = {file, arg0};
-		if (cv[i].kind == K_PS1) { // POPStarter finds <name>.VCD from an argv[0] of mass:/POPS/XX.<name>.ELF
-			char name[160];
-			snprintf(name, sizeof(name), "%s", cv[i].path + 5); // after "POPS/"
-			name[strlen(name) - 4] = 0;                          // without ".VCD"
-			snprintf(file, sizeof(file), "%s", POPSTARTER);
-			snprintf(arg0, sizeof(arg0), "mass:/POPS/XX.%s.ELF", name);
+		if (cv[i].kind == K_PS1) { // Ember receives the .cue path relative to Ember/games/ as argv[1]
+			char *argv[3] = {file, arg0, arg1};
+			snprintf(file, sizeof(file), "%s", EMBER_ELF);
+			snprintf(arg0, sizeof(arg0), "%s", EMBER_ELF);
+			snprintf(arg1, sizeof(arg1), "%s", cv[i].path + 12); // after "Ember/games/"
+			printf("launch: %s %s\n", file, arg1);
+			gfx_shutdown();
+			run_loader(3, argv);
+			printf("launch failed\n");
+			return;
 		} else {
+			char *argv[2] = {file, arg0};
 			if (!on_catalog(i)) snprintf(file, sizeof(file), "%s/%s", homedev, cv[i].path); // else app_fetch's
 			snprintf(arg0, sizeof(arg0), "%s", file);
+			printf("launch: %s as %s\n", file, arg0);
+			gfx_shutdown();
+			run_loader(2, argv);
+			printf("launch failed\n");
+			return;
 		}
-		printf("launch: %s as %s\n", file, arg0);
-		gfx_shutdown();
-		run_loader(2, argv);
-		printf("launch failed\n");
-		return;
 	}
 	static char dvd[200], gsm[24], gc[12] = "-gc=", mc0[64], root[16];
 	static char igr[3][48];

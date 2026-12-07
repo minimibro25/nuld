@@ -7,14 +7,13 @@ int fx_read(void *ctx, unsigned lba, void *buf, unsigned n) // 64-bit seek: ISOs
 	return fileXioLseek64(fd, (s64)lba * 2048, FIO_SEEK_SET) >= 0 && fileXioRead(fd, buf, n) == (int)n;
 }
 
-// VCD (POPStarter): a 1 MB header, then the disc's raw 2352-byte Mode 2 sectors, data 24 bytes in (cue2pops layout;
-// sources.md E). ponytail: Mode 2 assumed; Mode 1 PS1 data tracks would need offset 16
-static int vcd_read(void *ctx, unsigned lba, void *buf, unsigned n)
+// Raw 2352-byte BIN sector reader for PS1 (Mode 2 data 24 bytes in, Mode 1 data 16 bytes in)
+static int bin_read(void *ctx, unsigned lba, void *buf, unsigned n)
 {
 	int fd = *(int *)ctx;
 	for (unsigned k = 0; k * 2048 < n; k++) {
 		unsigned part = n - k * 2048 < 2048 ? n - k * 2048 : 2048;
-		if (fileXioLseek64(fd, 0x100000 + (s64)(lba + k) * 2352 + 24, FIO_SEEK_SET) < 0 ||
+		if (fileXioLseek64(fd, (s64)(lba + k) * 2352 + 24, FIO_SEEK_SET) < 0 ||
 		    fileXioRead(fd, (u8 *)buf + k * 2048, part) != (int)part) return 0;
 	}
 	return 1;
@@ -41,30 +40,121 @@ static int count_dir(const char *root, const char *dir, const char *ext)
 	return n;
 }
 
+static int count_ember(const char *root)
+{
+	char path[300], sub[300];
+	struct dirent *e, *se;
+	int n = 0;
+	snprintf(path, sizeof(path), "%s/Ember/games", root);
+	DIR *d = opendir(path);
+	while (d && (e = readdir(d))) {
+		if (e->d_name[0] == '.') continue;
+		if (has_ext(e->d_name, ".cue")) { n++; continue; }
+		snprintf(sub, sizeof(sub), "%s/%s", path, e->d_name);
+		DIR *sd = opendir(sub);
+		while (sd && (se = readdir(sd)))
+			if (has_ext(se->d_name, ".cue")) n++;
+		if (sd) closedir(sd);
+	}
+	if (d) closedir(d);
+	return n;
+}
+
+// Parse the first FILE "..." line inside a .cue to locate its .bin and extract the PS1 serial for covers
+static int cue_serial(const char *cue_path, char *raw)
+{
+	FILE *f = fopen(cue_path, "r");
+	if (!f) return 0;
+	char line[256], bin_name[200] = {0};
+	while (fgets(line, sizeof(line), f)) {
+		char *q1 = strchr(line, '"');
+		if (q1 && strstr(line, "FILE")) {
+			char *q2 = strchr(q1 + 1, '"');
+			if (q2 && q2 > q1 + 1) {
+				int len = q2 - (q1 + 1);
+				if (len >= (int)sizeof(bin_name)) len = sizeof(bin_name) - 1;
+				memcpy(bin_name, q1 + 1, len);
+				bin_name[len] = 0;
+				break;
+			}
+		}
+	}
+	fclose(f);
+	if (!*bin_name) return 0;
+	char bin_path[300];
+	const char *slash = strrchr(cue_path, '/');
+	if (slash) snprintf(bin_path, sizeof(bin_path), "%.*s/%s", (int)(slash - cue_path), cue_path, bin_name);
+	else snprintf(bin_path, sizeof(bin_path), "%s", bin_name);
+	int fd = fileXioOpen(bin_path, FIO_O_RDONLY);
+	int ok = fd >= 0 && iso_serial(bin_read, &fd, 1, raw);
+	if (fd >= 0) fileXioClose(fd);
+	return ok;
+}
+
+static void add_ember_cue(int s, int *n, const char *rel_path, const char *cue_name)
+{
+	if (*n >= MAXC) return;
+	char path[300], raw[16];
+	snprintf(cv[*n].path, sizeof(cv[*n].path), "Ember/games/%s", rel_path);
+	snprintf(path, sizeof(path), "%s/%s", src[s].root, cv[*n].path);
+	int ok = cue_serial(path, raw);
+	if (!ok) ok = name_serial(cue_name, raw);
+	done_n++;
+	memset(cv[*n].serial, 0, sizeof(cv[*n].serial));
+	if (ok) serial_dash(raw, cv[*n].serial);
+	iso_title(cue_name, cv[*n].title, sizeof(cv[*n].title));
+	cv[*n].kind = K_PS1, cv[*n].cd = 0, cv[*n].src = s;
+	(*n)++;
+}
+
+static int scan_ember(int s, int n) // Scans Ember/games/*.cue and Ember/games/<subfolder>/*.cue
+{
+	struct dirent *e, *se;
+	char base[300], sub[300], rel[240];
+	snprintf(base, sizeof(base), "%s/Ember/games", src[s].root);
+	DIR *d = opendir(base);
+	while (d && (e = readdir(d)) && n < MAXC) {
+		if (e->d_name[0] == '.') continue;
+		if (has_ext(e->d_name, ".cue")) {
+			add_ember_cue(s, &n, e->d_name, e->d_name);
+			continue;
+		}
+		snprintf(sub, sizeof(sub), "%s/%s", base, e->d_name);
+		DIR *sd = opendir(sub);
+		while (sd && (se = readdir(sd)) && n < MAXC) {
+			if (!has_ext(se->d_name, ".cue")) continue;
+			snprintf(rel, sizeof(rel), "%s/%s", e->d_name, se->d_name);
+			add_ember_cue(s, &n, rel, se->d_name);
+		}
+		if (sd) closedir(sd);
+	}
+	if (d) closedir(d);
+	return n;
+}
+
 unsigned src_want; // config [juegos] origen (phase 14)
 
-static int scan_dir(int s, int k, int n) // ISOs (k 0 DVD, 1 CD) or VCDs (2 POPS, the USB only) of source s from cv[n]
+static int scan_dir(int s, int k, int n) // ISOs (k 0 DVD, 1 CD) of source s from cv[n]
 {
-	static const char *dirs[3] = {"DVD", "CD", "POPS"};
+	static const char *dirs[2] = {"DVD", "CD"};
 	struct dirent *e;
 	char path[300], raw[16];
 	snprintf(path, sizeof(path), "%s/%s", src[s].root, dirs[k]);
 	DIR *d = opendir(path);
 	while (d && (e = readdir(d)) && n < MAXC) {
-		int ps1 = k == 2;
-		if (!has_ext(e->d_name, ps1 ? ".vcd" : ".iso")) continue;
+		if (!has_ext(e->d_name, ".iso")) continue;
 		snprintf(cv[n].path, sizeof(cv[n].path), "%s/%s", dirs[k], e->d_name);
 		snprintf(path, sizeof(path), "%s/%s", src[s].root, cv[n].path);
 		int fd = fileXioOpen(path, FIO_O_RDONLY);
-		int ok = fd >= 0 && iso_serial(ps1 ? vcd_read : fx_read, &fd, ps1, raw); // SYSTEM.CNF; the OPL name after
+		int ok = fd >= 0 && iso_serial(fx_read, &fd, 0, raw); // SYSTEM.CNF; the OPL name after
 		if (fd >= 0) fileXioClose(fd);
 		if (!ok) ok = name_serial(e->d_name, raw);
 		done_n++;
-		if (!ok && !ps1) { printf("%s: no PS2 SYSTEM.CNF nor OPL serial in the name, skipped\n", path); continue; }
+		if (!ok) { printf("%s: no PS2 SYSTEM.CNF nor OPL serial in the name, skipped\n", path); continue; }
 		memset(cv[n].serial, 0, sizeof(cv[n].serial));
-		if (ok) serial_dash(raw, cv[n].serial); // a PS1 game without one is still listed, without covers
+		if (ok) serial_dash(raw, cv[n].serial);
 		iso_title(e->d_name, cv[n].title, sizeof(cv[n].title));
-		cv[n].kind = ps1 ? K_PS1 : K_PS2, cv[n].cd = k == 1, cv[n].src = s;
+		cv[n].kind = K_PS2, cv[n].cd = k == 1, cv[n].src = s;
 		n++;
 	}
 	if (d) closedir(d);
@@ -152,7 +242,7 @@ static int by_title(const void *a, const void *b) // then by source
 	return c ? c : x->src - y->src;
 }
 
-void load_games(void) // PS2 ISOs of every source, PS1 VCDs and apps of the USB: serial, title, covers
+void load_games(void) // PS2 ISOs of every source, PS1 CUEs (Ember) and apps of the USB: serial, title, covers
 {
 	static ini cfg_app; // APPS/<dir>/title.cfg: "title=" and "boot=" (OPL)
 	struct dirent *e;
@@ -160,7 +250,7 @@ void load_games(void) // PS2 ISOs of every source, PS1 VCDs and apps of the USB:
 	int n = 1; // cv[0]: the disc drive, filled in by the disc thread
 	cv[0].kind = K_DISC, cv[0].disc = D_NONE;
 	snprintf(cv[0].title, sizeof(cv[0].title), L("Sin disco", "No disc"));
-	total_n = (src[0].type == SRC_USB ? count_dir(homedev, "POPS", ".vcd") : 0) + count_dir(homedev, "APPS", NULL);
+	total_n = (src[0].type == SRC_USB ? count_ember(homedev) : 0) + count_dir(homedev, "APPS", NULL);
 	for (int s = 0; s < nsrc; s++)
 		if (src[s].type != SRC_HDL && !(src[s].type == SRC_UDPFS && udpfs_cat) && (s || src_want & 1u << src[0].type))
 			total_n += count_dir(src[s].root, "DVD", ".iso") + count_dir(src[s].root, "CD", ".iso");
@@ -174,7 +264,7 @@ void load_games(void) // PS2 ISOs of every source, PS1 VCDs and apps of the USB:
 		else if (s || src_want & 1u << src[0].type) // src[0] is the home: its PS2 games only if it is a source
 			n = scan_dir(s, 1, scan_dir(s, 0, n));
 	}
-	if (src[0].type == SRC_USB) n = scan_dir(0, 2, n); // PS1: POPStarter reads mass:
+	if (src[0].type == SRC_USB) n = scan_ember(0, n); // PS1: Ember reads mass0:/Ember/games/
 	snprintf(path, sizeof(path), "%s/APPS", homedev);
 	DIR *d = opendir(path);
 	while (d && (e = readdir(d)) && n < MAXC) {
