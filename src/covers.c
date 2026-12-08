@@ -8,6 +8,32 @@ static void cover_dir(char *buf, size_t max, int is_ps1)
 	snprintf(buf, max, "%s/%s", homedev, is_ps1 ? "Ember/art" : "covers");
 }
 
+static void ps1_folder_name(const char *path, char *out, size_t max)
+{
+	const char *p = path;
+	if (!strncasecmp(p, "Ember/games/", 12)) p += 12;
+	const char *slash = strchr(p, '/');
+	if (slash && slash > p) {
+		size_t len = (size_t)(slash - p);
+		if (len >= max) len = max - 1;
+		memcpy(out, p, len);
+		out[len] = 0;
+	} else {
+		snprintf(out, max, "%s", p);
+		char *dot = strrchr(out, '.');
+		if (dot && dot > out) *dot = 0;
+	}
+}
+
+static const char *cover_key(const entry *e, char *buf, size_t max)
+{
+	if (e->kind == K_PS1) {
+		ps1_folder_name(e->path, buf, max);
+		if (*buf) return buf;
+	}
+	return *e->serial ? e->serial : e->title;
+}
+
 static void *make_half(const void *big, int sq) // 128x184 (128x128) grid tile from the big cover, in RAM only (phase 10)
 {
 	int n = COVER_HW * COVER_TALL(sq, COVER_HW, COVER_HH);
@@ -33,23 +59,24 @@ static void *load_c16(const char *path, unsigned w, unsigned h) // header check 
 	return pix;
 }
 
-
-static void cover_files(const char *serial, int sq, int is_ps1, void **big, void **small) // <dir>/<serial>.c16 + _s.c16, both or none
+static void cover_files(const char *id, int sq, int is_ps1, void **big, void **small) // <dir>/<id>.c16 + _s.c16, both or none
 {
-	char path[160], dir[128];
+	char path[300], dir[128];
 	*big = *small = NULL;
-	if (!*serial) return;
+	if (!*id) return;
 	cover_dir(dir, sizeof(dir), is_ps1);
-	snprintf(path, sizeof(path), "%s/%s.c16", dir, serial);
+	snprintf(path, sizeof(path), "%s/%s.c16", dir, id);
 	*big = load_c16(path, LW, COVER_TALL(sq, LW, LH));
-	snprintf(path, sizeof(path), "%s/%s_s.c16", dir, serial);
+	snprintf(path, sizeof(path), "%s/%s_s.c16", dir, id);
 	*small = *big ? load_c16(path, SW, COVER_TALL(sq, SW, SH)) : NULL;
 	if (!*small) free(*big), *big = NULL;
 }
 
 void load_covers(entry *e) // the disc's: the grid's half from the big one
 {
-	cover_files(e->serial, sq_e(e), e->kind == K_PS1, &e->big, &e->small);
+	char key[160];
+	const char *id = cover_key(e, key, sizeof(key));
+	cover_files(id, sq_e(e), e->kind == K_PS1, &e->big, &e->small);
 	e->half = e->big ? make_half(e->big, sq_e(e)) : NULL;
 }
 
@@ -61,17 +88,17 @@ void load_covers(entry *e) // the disc's: the grid's half from the big one
 volatile char cover_req[MAXC], cover_done[MAXC]; // sizes asked and not read yet / read (or not on the USB)
 int cover_seen[MAXC], frame_n; // render thread: the frame each cover was last drawn
 int cover_sema = -1, cover_lock = -1;
-static int save_c16(const char *serial, const char *suffix, const void *px, unsigned w, unsigned h, int is_ps1);
+static int save_c16(const char *id, const char *suffix, const void *px, unsigned w, unsigned h, int is_ps1);
 
-static void *half_file(const char *serial, int sq, int is_ps1, void **big, void **small) // _h.c16, made from the big one the first time
+static void *half_file(const char *id, int sq, int is_ps1, void **big, void **small) // _h.c16, made from the big one the first time
 {
-	char path[160], dir[128];
+	char path[300], dir[128];
 	cover_dir(dir, sizeof(dir), is_ps1);
-	snprintf(path, sizeof(path), "%s/%s_h.c16", dir, serial);
+	snprintf(path, sizeof(path), "%s/%s_h.c16", dir, id);
 	void *h = load_c16(path, COVER_HW, COVER_TALL(sq, COVER_HW, COVER_HH)); // an old-shape one fails here: made again
 	if (h) return h;
-	cover_files(serial, sq, is_ps1, big, small); // read anyway: the caller keeps them too
-	if (*big && (h = make_half(*big, sq))) save_c16(serial, "_h", h, COVER_HW, COVER_TALL(sq, COVER_HW, COVER_HH), is_ps1);
+	cover_files(id, sq, is_ps1, big, small); // read anyway: the caller keeps them too
+	if (*big && (h = make_half(*big, sq))) save_c16(id, "_h", h, COVER_HW, COVER_TALL(sq, COVER_HW, COVER_HH), is_ps1);
 	return h;
 }
 
@@ -96,7 +123,7 @@ void cover_evict(void) // render thread, between frames (the GS is done with the
 	if (kb <= COVER_KB || old < 0) return;
 	WaitSema(cover_lock);
 	void *b = cv[old].big, *s = cv[old].small, *h = cv[old].half;
-	cv[old].big = NULL, cv[old].small = cv[old].half = NULL, cover_req[old] = cover_done[old] = 0;
+	cv[old].big = NULL, cv[old].small = NULL, cv[old].half = NULL, cover_req[old] = cover_done[old] = 0;
 	SignalSema(cover_lock);
 	free(b), free(s), free(h);
 }
@@ -112,8 +139,8 @@ void cover_thread(void *arg) // woken by draw_cover
 			if (!b) continue;
 			if (cover_seen[i] < frame_n - 2) { cover_req[i] = 0; continue; } // scrolled past: asked again if drawn
 			void *im[3] = {NULL, NULL, NULL};
-			char path[160], dir[128];
-			const char *id = *cv[i].serial ? cv[i].serial : cv[i].title; // apps: covers/<title>.c16 (no serial)
+			char path[300], dir[128], key[160];
+			const char *id = cover_key(&cv[i], key, sizeof(key));
 			int sq = sq_e(&cv[i]);
 			int is_ps1 = cv[i].kind == K_PS1;
 			cover_dir(dir, sizeof(dir), is_ps1);
@@ -131,12 +158,12 @@ void cover_thread(void *arg) // woken by draw_cover
 // resized and dithered on the EE (cover.c), saved as .c16 pairs; after the splash, in the loader thread ----
 #define COVER_HOST "raw.githubusercontent.com"
 #define COVER_PATH "/xlenore/%s/main/covers/default/%s.jpg" // ps2-covers as tools/fetch_covers.py; psx-covers (PS1)
-static const char *cover_id(int i) { return *cv[i].serial ? cv[i].serial : cv[i].title; } // apps: no serial
+static const char *cover_id(int i, char *buf, size_t max) { return cover_key(&cv[i], buf, max); }
 static int has_cover(int i) // <dir>/<id>_s.c16 in this entry's shape
 {
-	char path[160], dir[128];
+	char path[300], dir[128], key[160];
 	cover_dir(dir, sizeof(dir), cv[i].kind == K_PS1);
-	snprintf(path, sizeof(path), "%s/%s_s.c16", dir, cover_id(i)); // written last by save_c16
+	snprintf(path, sizeof(path), "%s/%s_s.c16", dir, cover_id(i, key, sizeof(key))); // written last by save_c16
 	FILE *f = fopen(path, "rb");
 	unsigned hdr[4] = {0};
 	if (f) fread(hdr, 16, 1, f), fclose(f);
@@ -148,13 +175,13 @@ static int wants_cover(int i) // a PS2 / PS1 game without covers on the USB
 }
 volatile int dl_state, dl_done, dl_total, dl_got; // state: 0 idle, 1 connecting, 2 downloading, 3 done, NET_ERR_*
 
-static int save_c16(const char *serial, const char *suffix, const void *px, unsigned w, unsigned h, int is_ps1)
+static int save_c16(const char *id, const char *suffix, const void *px, unsigned w, unsigned h, int is_ps1)
 {
-	char path[160], dir[128];
+	char path[300], dir[128];
 	unsigned hdr[4] = {0, w, h, 0};
 	memcpy(hdr, "C16", 4);
 	cover_dir(dir, sizeof(dir), is_ps1);
-	snprintf(path, sizeof(path), "%s/%s%s.c16", dir, serial, suffix);
+	snprintf(path, sizeof(path), "%s/%s%s.c16", dir, id, suffix);
 	FILE *f = fopen(path, "wb");
 	if (f) setvbuf(f, NULL, _IONBF, 0); // as load_c16
 	int ok = f && fwrite(hdr, 16, 1, f) == 1 && fwrite(px, w * h * 2, 1, f) == 1;
@@ -163,15 +190,16 @@ static int save_c16(const char *serial, const char *suffix, const void *px, unsi
 	return ok;
 }
 
-
 static int cover_store(int i, const unsigned char *img, int n) // a JPG / PNG -> the .c16 pair on the USB and on screen
 {
+	char key[160];
 	int is_ps1 = cv[i].kind == K_PS1;
+	const char *id = cover_id(i, key, sizeof(key));
 	int sq = sq_e(&cv[i]), lh = COVER_TALL(sq, LW, LH), sh = COVER_TALL(sq, SW, SH);
 	unsigned short *big = memalign(64, LW * lh * 2), *small = memalign(64, SW * sh * 2);
 	if (!big || !small || !cover_from_image(img, n, big, small, sq)) { free(big), free(small); return 0; }
-	save_c16(cover_id(i), "", big, LW, lh, is_ps1); // shown even if the USB write fails; made again next boot
-	save_c16(cover_id(i), "_s", small, SW, sh, is_ps1);
+	save_c16(id, "", big, LW, lh, is_ps1); // shown even if the USB write fails; made again next boot
+	save_c16(id, "_s", small, SW, sh, is_ps1);
 	SyncDCache(big, big + LW * lh);
 	SyncDCache(small, small + SW * sh);
 	cover_set(i, (void *[3]){NULL, small, big}, 0); // off screen, cover_evict drops it again
@@ -183,7 +211,7 @@ static int cover_store(int i, const unsigned char *img, int n) // a JPG / PNG ->
 // lives next to the games); turned into the .c16 pair once, before any download. Loader thread: the network's owner
 void art_import(void)
 {
-	char path[300], name[80];
+	char path[360], name[160];
 	int got = 0, max = 1 << 20;
 	char *net = NULL; // the server's answers
 	snprintf(path, sizeof(path), "%s/covers", homedev);
@@ -194,7 +222,10 @@ void art_import(void)
 	mkdir(path, 0777);
 	for (int i = 1; i < ncv; i++) {
 		if (has_cover(i)) continue;
-		if (*cv[i].serial) // dash form back to OPL's: SLUS-20946 -> SLUS_209.46
+		if (cv[i].kind == K_PS1) {
+			ps1_folder_name(cv[i].path, name, sizeof(name));
+			if (!*name) continue;
+		} else if (*cv[i].serial) // dash form back to OPL's: SLUS-20946 -> SLUS_209.46
 			snprintf(name, sizeof(name), "%.4s_%.3s.%.2s", cv[i].serial, cv[i].serial + 5, cv[i].serial + 8);
 		else if (cv[i].kind == K_APP) // ponytail: a server app's URL-quoted name only matches without spaces
 			snprintf(name, sizeof(name), "%s", strrchr(cv[i].path, '/') + 1);
@@ -205,7 +236,7 @@ void art_import(void)
 			for (int e = 0; e < 2 && !f; e++) {
 				if (r && (!strcmp(roots[1], homedev) || src[(int)cv[i].src].type == SRC_HDL || on_catalog(i))) break; // not mounted
 				if (cv[i].kind == K_PS1)
-					snprintf(path, sizeof(path), "%s/Ember/art/%s_COV.%s", roots[r], name, e ? "jpg" : "png");
+					snprintf(path, sizeof(path), "%s/Ember/art/%s.%s", roots[r], name, e ? "jpg" : "png");
 				else
 					snprintf(path, sizeof(path), "%s/ART/%s_COV.%s", roots[r], name, e ? "jpg" : "png");
 				f = fopen(path, "rb");
@@ -248,7 +279,7 @@ void download_covers(void)
 	dl_state = 2;
 	int max = 1 << 20; // a JPG + headers; xlenore covers are about 135 KB (SLUS-21376)
 	char *buf = malloc(max);
-	char dir[24];
+	char dir[32];
 	snprintf(dir, sizeof(dir), "%s/covers", homedev);
 	mkdir(dir, 0777);
 	snprintf(dir, sizeof(dir), "%s/Ember", homedev);
